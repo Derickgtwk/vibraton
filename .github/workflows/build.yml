@@ -1,0 +1,107 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-24.04
+            cmake_args: -G Ninja -DCMAKE_BUILD_TYPE=Release
+            pluginval: pluginval_Linux.zip
+          - name: macOS
+            os: macos-14
+            cmake_args: -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=10.13
+            pluginval: pluginval_macOS.zip
+          - name: Windows
+            os: windows-2022
+            cmake_args: -G "Visual Studio 17 2022" -A x64
+            pluginval: pluginval_Windows.zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libasound2-dev libjack-jackd2-dev \
+            libfreetype-dev libfontconfig1-dev libgl1-mesa-dev \
+            libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
+            libxinerama-dev libxrandr-dev libxrender-dev
+
+      - name: Install Ninja (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja || true
+
+      - name: Configure
+        shell: bash
+        run: cmake -S . -B build ${{ matrix.cmake_args }}
+
+      - name: Build plugin
+        shell: bash
+        run: cmake --build build --config Release --parallel 4 --target MagnatoneVibrato_All
+
+      - name: Build offline test
+        shell: bash
+        run: cmake --build build --config Release --target offline_test
+
+      - name: Run offline test
+        shell: bash
+        run: |
+          exe=$(find build -type f \( -name offline_test -o -name offline_test.exe \) | head -n1)
+          mkdir -p test-output && cd test-output
+          "../$exe" 48000 | tee offline_test.log
+
+      - name: Validate VST3 with pluginval
+        shell: bash
+        run: |
+          curl -sSL -o pluginval.zip "https://github.com/Tracktion/pluginval/releases/latest/download/${{ matrix.pluginval }}"
+          unzip -q pluginval.zip -d pluginval
+          case "$RUNNER_OS" in
+            macOS)   pv=pluginval/pluginval.app/Contents/MacOS/pluginval ;;
+            Windows) pv=pluginval/pluginval.exe ;;
+            *)       pv=pluginval/pluginval ;;
+          esac
+          "$pv" --strictness-level 5 --skip-gui-tests --validate-in-process \
+            --validate "build/MagnatoneVibrato_artefacts/Release/VST3/Magnatone Vibrato.vst3"
+
+      - name: Validate AU with auval
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "build/MagnatoneVibrato_artefacts/Release/AU/Magnatone Vibrato.component" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          auval -a | grep -i vbtn || true
+          auval -strict -v aufx Mgvb Vbtn
+
+      - name: Upload plugins
+        uses: actions/upload-artifact@v4
+        with:
+          name: MagnatoneVibrato-${{ matrix.name }}
+          path: |
+            build/MagnatoneVibrato_artefacts/Release/VST3
+            build/MagnatoneVibrato_artefacts/Release/AU
+            build/MagnatoneVibrato_artefacts/Release/Standalone
+          if-no-files-found: error
+
+      - name: Upload test renders
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-test-${{ matrix.name }}
+          path: test-output
+          if-no-files-found: ignore
